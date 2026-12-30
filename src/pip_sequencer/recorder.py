@@ -1,9 +1,14 @@
 import subprocess
 import sys
 import os
-import pkg_resources
 import json
 import shutil # For shutil.which
+
+from .packages import (
+    get_installed_versions,
+    normalize_name,
+    parse_requested_names,
+)
 
 from .history import (
     add_install_entry,
@@ -12,28 +17,12 @@ from .history import (
     save_exported_sequence,
     get_history_path,
     get_export_path,
-    EXPORT_FILE_NAME
 )
 
 # --- Helper to check if uv is available ---
 def _is_uv_available():
     """Checks if the 'uv' executable is available in the PATH."""
     return shutil.which('uv') is not None
-
-# --- get_package_version (Remains the same) ---
-def get_package_version(package_name):
-    """Gets the installed version of a package."""
-    try:
-        # Normalize name for lookup using pkg_resources standard
-        normalized_name = pkg_resources.safe_name(package_name).lower()
-        return pkg_resources.get_distribution(normalized_name).version
-    except pkg_resources.DistributionNotFound:
-        # print(f"Debug: Version not found for '{package_name}' (normalized: '{normalized_name}')") # Optional debug
-        return None
-    except Exception as e:
-        print(f"Warning: Error getting version for '{package_name}': {e}")
-        return None
-
 
 # --- run_pip_install (MODIFIED to accept backend) ---
 def run_pip_install(backend, packages_to_install, pip_args=None):
@@ -88,35 +77,8 @@ def record_install(backend, packages_to_install, pip_args=None, history_path=Non
     # Combine packages and args for recording the original command
     original_command_args = packages_to_install + (pip_args if pip_args else [])
 
-    # Identify explicitly requested package names (best effort)
-    requested_base_names = set()
-    for pkg_spec in packages_to_install:
-        # Ignore arguments/options starting with '-' unless part of a valid spec (e.g., URL, path)
-        if pkg_spec.startswith('-') and not any(c in pkg_spec for c in":/@"):
-             # Likely an option like -r, -e, -c, --upgrade etc. skip parsing as package name
-             continue
-        try:
-            # pkg_resources Requirement parsing is good for standard names/specs
-            req = pkg_resources.Requirement.parse(pkg_spec)
-            requested_base_names.add(req.project_name.lower())
-        except ValueError:
-             # Handle complex cases like URLs, file paths, git links etc.
-             # We won't try complex parsing here, just record the command
-             # The version lookup later will try based on assumption or fail gracefully
-             print(f"Info: Could not parse '{pkg_spec}' as standard requirement. Will attempt version lookup if install succeeds.")
-             # Basic fallback: try to guess name before first standard specifier/separator
-             name_part = pkg_spec
-             # Prioritize separators that strongly indicate end of name
-             for char in ['==', '<=', '>=', '<', '>', '~=', '===', '!=', '[', '#', '@', ' ']:
-                 if char in name_part:
-                     name_part = name_part.split(char, 1)[0].strip()
-                     break
-             # Further cleanup for potential file paths or URLs
-             if os.path.sep in name_part or ':' in name_part:
-                 # Too complex, don't add a likely incorrect base name
-                 pass
-             elif name_part:
-                requested_base_names.add(name_part.lower())
+    # Identify explicitly requested package names, including those listed in -r files
+    requested_names = parse_requested_names(original_command_args)
 
     # Calls run_pip_install with the backend
     if not run_pip_install(backend, packages_to_install, pip_args):
@@ -126,36 +88,24 @@ def record_install(backend, packages_to_install, pip_args=None, history_path=Non
     # --- Version Recording Logic ---
     installed_info = []
     print("Recording versions for explicitly requested/identified packages...")
-    # Rescan installed packages *after* the install command finishes
-    pkg_resources.working_set = pkg_resources.WorkingSet()
+    # Scan installed packages *after* the install command finishes
+    installed_versions = get_installed_versions()
 
-    # Filter out duplicates and attempt version lookup
-    unique_requested_names = set()
-    for name in requested_base_names:
-        # Normalize name for consistent checking
-        normalized_name = pkg_resources.safe_name(name).lower()
-        if normalized_name: # Avoid empty strings if parsing failed badly
-            unique_requested_names.add(normalized_name)
-
-    for name in unique_requested_names:
-        version = get_package_version(name) # Uses normalized name internally
+    for name in requested_names:
+        version = installed_versions.get(name)
         if version:
-            # Store the original name/spec if possible, fallback to normalized?
-            # Let's store normalized name for consistency in replay keys
             installed_info.append({"package": name, "version": version})
         else:
             print(f"Could not determine installed version for '{name}' after install. It will not be added to the sequence record with a version.")
-            # Optionally record without version? For now, skip to ensure replay works cleanly.
-            # installed_info.append({"package": name, "version": None})
 
     # --- History Saving Logic ---
     # Backend choice isn't saved, only the command and outcome
     if installed_info:
          add_install_entry(original_command_args, installed_info, path=history_path)
-    elif unique_requested_names: # If names requested but versions not found
+    elif requested_names: # If names requested but versions not found
          print("Install command ran, but version lookup failed for requested packages. Recording command without versions.")
          add_install_entry(original_command_args, [], path=history_path) # Record generic entry
-    else: # Covers case where run_pip_install succeeded but no packages requested (e.g. -r file only)
+    else: # Covers case where run_pip_install succeeded but no package names were identified (e.g. a URL or local path)
          print("Install command ran, but no specific packages were explicitly requested or resolved for version recording.")
          add_install_entry(original_command_args, [], path=history_path) # Record generic entry
 
@@ -181,14 +131,12 @@ def run_pip_uninstall(backend, packages_to_uninstall, pip_args=None):
 
     command = list(base_command)
     command.append("uninstall")
-    command.append("-y") # Add -y automatically
+    if backend == 'pip':
+        command.append("-y") # Never prompt. uv doesn't prompt, and rejects this option
 
-    if pip_args:
-        # Filter out -y if user accidentally provided it (case-insensitive)
-        filtered_args = [arg for arg in pip_args if arg.lower() != '-y' and arg.lower() != '--yes']
-        command.extend(filtered_args)
-    # Add packages *after* options
-    command.extend(packages_to_uninstall)
+    # Add packages *after* options, dropping any -y the user provided
+    all_args = (pip_args or []) + packages_to_uninstall
+    command.extend(arg for arg in all_args if arg.lower() not in ('-y', '--yes'))
 
     print(f"Running command via {backend_name}: {' '.join(command)}")
     try:
@@ -221,10 +169,9 @@ def run_pip_uninstall(backend, packages_to_uninstall, pip_args=None):
 # --- record_uninstall (MODIFIED to accept backend) ---
 def record_uninstall(backend, packages_to_uninstall, pip_args=None, history_path=None):
     """Runs pip uninstall via specified backend and records."""
-    # Parse requested packages (excluding options)
-    requested_packages = [pkg for pkg in packages_to_uninstall if not pkg.startswith('-')]
     # Combine packages and args for recording the original command
     original_command_args = packages_to_uninstall + (pip_args if pip_args else [])
+    requested_packages = parse_requested_names(original_command_args)
 
     # Calls run_pip_uninstall with the backend
     if not run_pip_uninstall(backend, packages_to_uninstall, pip_args):
@@ -238,12 +185,13 @@ def record_uninstall(backend, packages_to_uninstall, pip_args=None, history_path
 
 # --- replay_install (MODIFIED to accept backend) ---
 def replay_install(backend, history_path=None, start_step=1, end_step=None, target_file=None):
-    """Replays the installation sequence using the specified backend."""
+    """Replays the installation sequence using the specified backend.
+
+    Returns True only if at least one step was replayed and none failed.
+    """
     # --- Load History/Export File ---
-    is_export_file = False
     history = []
     if target_file:
-        is_export_file = os.path.basename(target_file) == EXPORT_FILE_NAME
         replay_file_path = target_file
         print(f"Attempting to replay from specified file: {replay_file_path}")
         try:
@@ -251,17 +199,16 @@ def replay_install(backend, history_path=None, start_step=1, end_step=None, targ
                  content = f.read()
                  history = [] if not content else json.loads(content)
         except FileNotFoundError:
-             print(f"Error: Replay file not found: {replay_file_path}"); return
+             print(f"Error: Replay file not found: {replay_file_path}", file=sys.stderr); return False
         except (json.JSONDecodeError, IOError) as e:
-             print(f"Error: Could not load/parse replay file {replay_file_path}: {e}"); return
+             print(f"Error: Could not load/parse replay file {replay_file_path}: {e}", file=sys.stderr); return False
     else:
         replay_file_path = get_history_path(history_path)
         print(f"Attempting to replay from history file: {replay_file_path}")
         history = load_history(path=history_path)
-        is_export_file = False
 
     if not history:
-        print(f"Replay file '{replay_file_path}' empty/not loaded. Nothing to replay."); return
+        print(f"Replay file '{replay_file_path}' empty/not loaded. Nothing to replay.", file=sys.stderr); return False
 
     print(f"Starting replay using '{backend}' backend from file: {replay_file_path}") # Mention backend
 
@@ -279,15 +226,17 @@ def replay_install(backend, history_path=None, start_step=1, end_step=None, targ
         if not (effective_start_step <= seq <= effective_end_step):
             continue
 
+        # Export entries have no action; recognise them by shape, since the file can have any name
         action = entry.get('action')
-        if not is_export_file and action != "install":
+        is_export_entry = action is None and "packages" in entry
+        if not is_export_entry and action != "install":
             print(f"Skipping step {seq}: Action '{action}' not replayed from history file.")
             continue
 
         print(f"\n--- Replaying Step {seq} (using {backend}) ---")
 
         # Determine package list ('installed' for history, 'packages' for export)
-        installed_list = entry.get("installed") if not is_export_file else entry.get("packages")
+        installed_list = entry.get("packages") if is_export_entry else entry.get("installed")
         if not isinstance(installed_list, list) or not installed_list:
             print(f"Skipping step {seq}: No valid package list found."); continue
 
@@ -336,12 +285,15 @@ def replay_install(backend, history_path=None, start_step=1, end_step=None, targ
         status = "partially completed" if replay_failed else "completed"
         print(f"Replay {status} using '{backend}' backend. Processed {steps_processed_count} step(s) {range_desc} from {replay_file_path}.")
         if replay_failed: print("Replay stopped due to an error during installation.")
+    elif replay_failed:
+         print(f"Replay failed using '{backend}' backend. No steps from {replay_file_path} were completed.")
     else:
          range_desc = f"in range {effective_start_step}"
          if end_step is not None: range_desc += f" to {end_step}"
          else: range_desc += " onwards"
          print(f"No eligible install steps found {range_desc} in {replay_file_path}.")
     print("----------------------")
+    return steps_processed_count > 0 and not replay_failed
 
 
 # --- export_sequence (Remains the same, backend independent) ---
@@ -353,14 +305,7 @@ def export_sequence(history_path=None, export_file_path=None):
         return
 
     print("Getting list of currently installed packages...")
-    pkg_resources.working_set = pkg_resources.WorkingSet() # Ensure it's fresh
-    installed_packages_map = {} # Store as {normalized_name: distribution}
-    try:
-        for dist in pkg_resources.working_set:
-             installed_packages_map[dist.key] = dist # key is already normalized name
-    except Exception as e:
-        print(f"Error getting installed packages via pkg_resources: {e}. Cannot perform export accurately.")
-        return
+    installed_packages_map = get_installed_versions() # {normalized_name: version}
 
     if not installed_packages_map:
         print("Warning: No installed packages found in the current environment.")
@@ -393,7 +338,7 @@ def export_sequence(history_path=None, export_file_path=None):
             pkg_name = item.get("package")
             if not pkg_name: continue # Skip malformed
 
-            normalized_name = pkg_resources.safe_name(pkg_name).lower()
+            normalized_name = normalize_name(pkg_name)
 
             # Check 1: Is the package currently installed?
             if normalized_name not in installed_packages_map:
