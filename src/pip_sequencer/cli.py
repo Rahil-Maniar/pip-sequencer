@@ -8,7 +8,35 @@ from .recorder import (
     export_sequence,
     _is_uv_available # Import check function for early exit
 )
-from .history import get_history_path, get_export_path, EXPORT_FILE_NAME
+from .history import get_history_path, get_export_path
+
+class PseqArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that can hand all arguments to the backend untouched.
+
+    argparse rejects options it doesn't know, such as the -r in 'install -r requirements.txt'.
+    """
+
+    def __init__(self, *args, passthrough=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passthrough = passthrough
+
+    def parse_known_args(self, args=None, namespace=None):
+        if not self.passthrough:
+            return super().parse_known_args(args, namespace)
+
+        args = list(args or [])
+        split_at = args.index('--') if '--' in args else len(args)
+        packages, pip_args = args[:split_at], args[split_at + 1:]
+        if '-h' in packages or '--help' in packages:
+            self.print_help()
+            self.exit()
+        if not packages and not pip_args:
+            self.error("the following arguments are required: packages")
+
+        namespace = argparse.Namespace() if namespace is None else namespace
+        namespace.packages = packages
+        namespace.pip_args = pip_args
+        return namespace, []
 
 # --- Argument Definition Helpers ---
 
@@ -17,7 +45,7 @@ def add_common_install_args(parser):
     parser.add_argument(
         "packages",
         nargs='+',
-        help="Package(s) or requirements file(s) to install"
+        help="Package(s) to install, or -r FILE for a requirements file"
     )
     parser.add_argument(
         'pip_args',
@@ -61,7 +89,7 @@ def add_common_replay_args(parser):
 
 def main():
     # Main parser for pseq/pip-sequencer
-    parser = argparse.ArgumentParser(
+    parser = PseqArgumentParser(
         # Use 'pseq' as the primary program name in help messages
         prog='pseq',
         description="Record, replay, and export pip/uv installation sequences with user-selectable backend.",
@@ -110,6 +138,7 @@ Example: 'pseq uv install ...' or 'pseq install ...' (uses pip).""",
         # Install Action
         parser_install = action_subparsers.add_parser(
             "install",
+            passthrough=True,
             help=f"Install packages and record using '{backend_name}'.",
             description=f"Wraps '{backend_name} install'. Records packages and versions to the history file."
         )
@@ -118,6 +147,7 @@ Example: 'pseq uv install ...' or 'pseq install ...' (uses pip).""",
         # Uninstall Action
         parser_uninstall = action_subparsers.add_parser(
             "uninstall",
+            passthrough=True,
              help=f"Uninstall packages and record using '{backend_name}'.",
              description=f"Wraps '{backend_name} uninstall'. Records requested packages to the history file."
         )
@@ -156,6 +186,7 @@ Example: 'pseq uv install ...' or 'pseq install ...' (uses pip).""",
     # Install (Defaults to pip)
     parser_install_direct = subparsers.add_parser(
         'install',
+        passthrough=True,
         help="Install packages and record (uses 'pip' backend by default)."
     )
     add_common_install_args(parser_install_direct)
@@ -163,6 +194,7 @@ Example: 'pseq uv install ...' or 'pseq install ...' (uses pip).""",
     # Uninstall (Defaults to pip)
     parser_uninstall_direct = subparsers.add_parser(
         'uninstall',
+        passthrough=True,
         help="Uninstall packages and record (uses 'pip' backend by default)."
     )
     add_common_uninstall_args(parser_uninstall_direct)
@@ -222,33 +254,27 @@ Example: 'pseq uv install ...' or 'pseq install ...' (uses pip).""",
 
         # --- Dispatch to appropriate function ---
         if actual_command == "install":
-            pip_options = args.pip_args
-            # Correctly handle case where REMIANDER might capture '--'
-            if pip_options and pip_options[0] == '--':
-                pip_options = pip_options[1:]
             # Pass effective_backend to recorder function
-            if not record_install(effective_backend, args.packages, pip_args=pip_options, history_path=history_file_to_use):
+            if not record_install(effective_backend, args.packages, pip_args=args.pip_args, history_path=history_file_to_use):
                  exit_code = 1
 
         elif actual_command == "uninstall":
-            pip_options = args.pip_args
-            if pip_options and pip_options[0] == '--':
-                pip_options = pip_options[1:]
             # Pass effective_backend to recorder function
-            if not record_uninstall(effective_backend, args.packages, pip_args=pip_options, history_path=history_file_to_use):
+            if not record_uninstall(effective_backend, args.packages, pip_args=args.pip_args, history_path=history_file_to_use):
                  exit_code = 1
 
         elif actual_command == "replay":
             replay_target = args.from_export
             # Pass effective_backend to recorder function
-            # Replay function handles its own errors/status printing
-            replay_install(
+            # Replay function prints its own errors/status
+            if not replay_install(
                 effective_backend, # Pass chosen backend
                 history_path=history_file_to_use if replay_target is None else None,
                 start_step=args.start,
                 end_step=args.end,
                 target_file=replay_target
-            )
+            ):
+                exit_code = 1
 
         elif actual_command == "export":
             # Export function handles its own errors/status printing
