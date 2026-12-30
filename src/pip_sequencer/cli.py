@@ -1,296 +1,206 @@
+"""The pseq command line."""
 import argparse
+import contextlib
+import json
 import sys
-import os
-from .recorder import (
-    record_install,
-    record_uninstall,
-    replay_install,
-    export_sequence,
-    _is_uv_available # Import check function for early exit
-)
-from .history import get_history_path, get_export_path
+
+from . import claude, recorder
+from .environment import PseqError
+from .history import get_export_path, get_history_path
+
 
 class PseqArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that can hand all arguments to the backend untouched.
+    """ArgumentParser that leaves backend arguments alone.
 
+    With passthrough, everything except pseq's own options goes to the backend, because
     argparse rejects options it doesn't know, such as the -r in 'install -r requirements.txt'.
+    With takes_backend_args, only what follows '--' does.
     """
 
-    def __init__(self, *args, passthrough=False, **kwargs):
+    def __init__(self, *args, passthrough=False, takes_backend_args=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.passthrough = passthrough
+        self.takes_backend_args = passthrough or takes_backend_args
 
     def parse_known_args(self, args=None, namespace=None):
-        if not self.passthrough:
+        if not self.takes_backend_args:
             return super().parse_known_args(args, namespace)
 
         args = list(args or [])
-        split_at = args.index('--') if '--' in args else len(args)
-        packages, pip_args = args[:split_at], args[split_at + 1:]
-        if '-h' in packages or '--help' in packages:
-            self.print_help()
-            self.exit()
-        if not packages and not pip_args:
-            self.error("the following arguments are required: packages")
+        split_at = args.index("--") if "--" in args else len(args)
+        args, backend_args = args[:split_at], args[split_at + 1:]
+        if self.passthrough:
+            namespace = argparse.Namespace(**self._defaults)
+            namespace.packages = self._take_own_options(args, namespace)
+            if not namespace.packages and not backend_args:
+                self.error("the following arguments are required: packages")
+            extras = []
+        else:
+            namespace, extras = super().parse_known_args(args, namespace)
+        namespace.backend_args = backend_args
+        return namespace, extras
 
-        namespace = argparse.Namespace() if namespace is None else namespace
-        namespace.packages = packages
-        namespace.pip_args = pip_args
-        return namespace, []
+    def _take_own_options(self, args, namespace):
+        """Stores pseq's own options in the namespace and returns the other arguments."""
+        namespace.json, namespace.reason, namespace.python = False, None, None
+        rest = []
+        args = iter(args)
+        for arg in args:
+            name, has_value, value = arg.partition("=")
+            if arg in ("-h", "--help"):
+                self.print_help()
+                self.exit()
+            elif arg == "--json":
+                namespace.json = True
+            elif name in ("--reason", "--python"):
+                value = value if has_value else next(args, None)
+                if not value:
+                    self.error(f"argument {name}: expected one argument")
+                setattr(namespace, name[2:], value)
+            else:
+                rest.append(arg)
+        return rest
 
-# --- Argument Definition Helpers ---
 
-def add_common_install_args(parser):
-    """Helper to add common args for install commands."""
-    parser.add_argument(
-        "packages",
-        nargs='+',
-        help="Package(s) to install, or -r FILE for a requirements file"
-    )
-    parser.add_argument(
-        'pip_args',
-        nargs=argparse.REMAINDER,
-        help="Arguments to pass directly to the backend install command (prefix with '--', e.g., -- --no-cache-dir)"
-    )
+# --- Argument definitions ---
 
-def add_common_uninstall_args(parser):
-    """Helper to add common args for uninstall commands."""
-    parser.add_argument(
-        "packages",
-        nargs='+',
-        help="Package(s) to uninstall"
-    )
-    parser.add_argument(
-        'pip_args',
-        nargs=argparse.REMAINDER,
-        help="Arguments to pass directly to the backend uninstall command (prefix with '--', e.g., -- --no-save)"
-    )
+def add_common_options(parser):
+    parser.add_argument("--json", action="store_true", help="Print the result as JSON, and everything else to stderr.")
+    parser.add_argument("--python", metavar="PATH", help="Interpreter or virtual environment to use.")
 
-def add_common_replay_args(parser):
-    """Helper to add common args for replay commands."""
-    parser.add_argument(
-        "--from-export",
-        metavar="EXPORT_FILE",
-        nargs='?', # Optional argument for the path
-        const=get_export_path(), # Default value if flag is present *without* a value
-        default=None, # Default if flag is *absent*
-        help=f"Replay from a filtered export file instead of the full history file. If path omitted, defaults to '{get_export_path()}'.",
-    )
-    parser.add_argument(
-        "--start", type=int, default=1, metavar="N",
-        help="Sequence number (from the file being replayed) to start replay from."
-    )
-    parser.add_argument(
-        "--end", type=int, default=None, metavar="N",
-        help="Sequence number (from the file being replayed) to end replay at (inclusive). Default: replay to the end."
-    )
 
-# --- Main Function ---
+def add_backend_actions(subparsers, backend):
+    """Adds the actions that use a backend. For rollback, None picks whichever is available."""
+    label = backend or "pip"
+
+    for action in ("install", "uninstall"):
+        parser = subparsers.add_parser(
+            action, passthrough=True,
+            help=f"{action.capitalize()} packages using '{label}' and record it.",
+            description=f"Wraps '{label} {action}'. Any of its options can be used too.",
+        )
+        # Only for the help: see PseqArgumentParser
+        parser.add_argument("packages", nargs="+", help="Packages, or -r FILE for a requirements file.")
+        parser.add_argument("--reason", metavar="TEXT", help="Why, to be saved in the history.")
+        add_common_options(parser)
+        parser.set_defaults(backend=label)
+
+    parser = subparsers.add_parser(
+        "replay",
+        help=f"Replay installs from history or an export using '{label}'.",
+        description="Installs the recorded packages again, in the same order.",
+    )
+    parser.add_argument(
+        "--from-export", metavar="EXPORT_FILE", nargs="?", const=get_export_path(),
+        help="Replay an export file instead of the history. Without a path: pip_sequence_export.json.",
+    )
+    parser.add_argument("--start", type=int, default=1, metavar="N", help="First sequence number to replay.")
+    parser.add_argument("--end", type=int, metavar="N", help="Last sequence number to replay.")
+    add_common_options(parser)
+    parser.set_defaults(backend=label)
+
+    parser = subparsers.add_parser(
+        "rollback", takes_backend_args=True,
+        help="Undo the last change, or restore a checkpoint.",
+        description="Restores every package, dependencies included. Without a checkpoint, undoes the last "
+                    "change; repeat to go further back. Put install options such as --index-url after '--'.",
+    )
+    parser.add_argument("checkpoint", nargs="?", help="Checkpoint ID or name, as shown by 'pseq status'.")
+    parser.add_argument("--dry-run", action="store_true", help="Show what would change, without doing it.")
+    add_common_options(parser)
+    parser.set_defaults(backend=backend)
+
+
+def build_parser():
+    parser = PseqArgumentParser(
+        prog="pseq",
+        description="Record, undo, replay and export pip/uv package changes.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  pseq install requests              # Install using pip (default)
+  pseq uv install flask              # Install using uv
+  pseq rollback                      # Undo the last change
+  pseq status                        # Show changes, failures and checkpoints
+  pseq init claude                   # Record what Claude Code installs
+  pseq export -o my_sequence.json    # Export the current state
+  pseq replay --from-export my_sequence.json
+""",
+    )
+    parser.add_argument("--file", "-f", metavar="HISTORY_FILE", default=get_history_path(),
+                        help="History file (default: .pip_sequence.json in the current directory).")
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    add_backend_actions(subparsers, None)
+
+    for backend in ("pip", "uv"):
+        backend_parser = subparsers.add_parser(backend, help=f"Use {backend} for the action that follows.")
+        add_backend_actions(backend_parser.add_subparsers(dest="command", required=True, metavar="ACTION"), backend)
+
+    checkpoint = subparsers.add_parser("checkpoint", help="Save the environment's current state, to roll back to.")
+    checkpoint.add_argument("name", nargs="?", help="Name to use with 'pseq rollback'.")
+    add_common_options(checkpoint)
+
+    status = subparsers.add_parser("status", help="Show recent changes, failed installs and checkpoints.")
+    status.add_argument("--limit", type=int, default=10, metavar="N", help="How many of each (default: 10).")
+    add_common_options(status)
+
+    export = subparsers.add_parser(
+        "export", help=f"Export the current state's install sequence and {recorder.FREEZE_FILE_NAME}.")
+    export.add_argument("--output", "-o", metavar="EXPORT_FILE", default=get_export_path(),
+                        help="Export file (default: pip_sequence_export.json in the current directory).")
+    add_common_options(export)
+
+    init = subparsers.add_parser("init", help="Record the package changes of a coding agent automatically.")
+    init.add_argument("agent", choices=["claude"], help="The agent to set up, in the current project.")
+    init.add_argument("--shared", action="store_true",
+                      help="Use .claude/settings.json, to be committed, instead of your own settings.local.json.")
+    init.add_argument("--remove", action="store_true", help="Remove the hooks again.")
+    init.add_argument("--json", action="store_true", help="Print the result as JSON.")
+
+    hook = subparsers.add_parser("hook", description="Called by the hooks that 'pseq init' sets up.")
+    hook.add_argument("agent", choices=["claude"])
+    return parser
+
+
+# --- Running ---
+
+def run(args):
+    """Runs the requested command and returns its result."""
+    if args.command in ("install", "uninstall"):
+        record = recorder.record_install if args.command == "install" else recorder.record_uninstall
+        return record(args.backend, args.packages, args.backend_args, args.file, args.python, args.reason)
+    if args.command == "replay":
+        return recorder.replay_install(args.backend, args.file, args.start, args.end, args.from_export, args.python)
+    if args.command == "rollback":
+        return recorder.rollback(args.backend, args.checkpoint, args.dry_run, args.backend_args, args.file, args.python)
+    if args.command == "checkpoint":
+        return recorder.create_checkpoint(args.name, args.file, args.python)
+    if args.command == "status":
+        return recorder.status(args.file, args.python, args.limit)
+    if args.command == "export":
+        return recorder.export_sequence(args.file, args.output, args.python)
+    return claude.init_claude(args.shared, args.remove)
+
 
 def main():
-    # Main parser for pseq/pip-sequencer
-    parser = PseqArgumentParser(
-        # Use 'pseq' as the primary program name in help messages
-        prog='pseq',
-        description="Record, replay, and export pip/uv installation sequences with user-selectable backend.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        # Update epilog examples to use 'pseq'
-        epilog="""Examples:
-  pseq install requests              # Install requests using pip backend (default)
-  pseq uv install flask              # Install flask using uv backend
-  pseq pip uninstall django         # Uninstall django using pip backend explicitly
-  pseq replay --from-export        # Replay exported sequence using pip backend (default)
-  pseq uv replay --start 5         # Replay steps 5+ from history using uv backend
-  pseq export -o my_sequence.json  # Export current state sequence
-        """
-    )
-    parser.add_argument(
-        "--file", "-f",
-        metavar="HISTORY_FILE",
-        help=f"Path to the sequence history file used for recording and potentially replaying/exporting.",
-        default=get_history_path()
-    )
+    # Backend output may not be printable in a Windows console's encoding
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError):
+            stream.reconfigure(errors="replace")
 
-    # --- Top-level subparsers: uv, pip, or direct action (defaults to pip) ---
-    subparsers = parser.add_subparsers(
-        dest="backend_or_command",
-        required=True,
-        metavar='COMMAND | BACKEND',
-        title='Commands and Backends',
-        description=f"""Choose an action like 'install', 'uninstall', 'replay', 'export'
-(these default to using the 'pip' backend for installation/uninstallation),
-or explicitly specify the backend ('uv' or 'pip') before the action.
-Example: 'pseq uv install ...' or 'pseq install ...' (uses pip).""",
-        help="Action command or explicit backend selection."
-    )
-
-    # --- Define actions (install, uninstall, replay) ---
-    def add_actions_to_parser(target_parser, backend_name="pip"):
-        """Adds install, uninstall, replay subparsers to a given parser."""
-        action_subparsers = target_parser.add_subparsers(
-            dest="command",
-            required=True,
-            metavar='ACTION',
-            title=f'Actions (using {backend_name} backend)',
-            help=f"Action to perform using the '{backend_name}' backend."
-        )
-
-        # Install Action
-        parser_install = action_subparsers.add_parser(
-            "install",
-            passthrough=True,
-            help=f"Install packages and record using '{backend_name}'.",
-            description=f"Wraps '{backend_name} install'. Records packages and versions to the history file."
-        )
-        add_common_install_args(parser_install)
-
-        # Uninstall Action
-        parser_uninstall = action_subparsers.add_parser(
-            "uninstall",
-            passthrough=True,
-             help=f"Uninstall packages and record using '{backend_name}'.",
-             description=f"Wraps '{backend_name} uninstall'. Records requested packages to the history file."
-        )
-        add_common_uninstall_args(parser_uninstall)
-
-        # Replay Action
-        parser_replay = action_subparsers.add_parser(
-            "replay",
-             help=f"Replay installs from history or export using '{backend_name}'.",
-             description=f"Reads install sequences and re-installs packages sequentially using '{backend_name}'."
-        )
-        add_common_replay_args(parser_replay)
-
-    # --- Backend Subparsers ---
-
-    # UV Backend
-    parser_uv = subparsers.add_parser(
-        'uv',
-        help="Use 'uv' backend for subsequent actions (install, uninstall, replay). Requires 'uv' in PATH.",
-        description="Prefix actions with 'uv' to use the uv package manager backend."
-    )
-    add_actions_to_parser(parser_uv, backend_name="uv") # Add install/uninstall/replay under 'uv'
-
-    # PIP Backend (Explicit)
-    parser_pip = subparsers.add_parser(
-        'pip',
-        help="Explicitly use 'pip' backend for subsequent actions (install, uninstall, replay).",
-        description="Prefix actions with 'pip' to explicitly use the pip package manager backend."
-    )
-    add_actions_to_parser(parser_pip, backend_name="pip") # Add install/uninstall/replay under 'pip'
-
-
-    # --- Direct Actions (Default to PIP backend) ---
-    # These are treated as if 'pip' was specified first.
-
-    # Install (Defaults to pip)
-    parser_install_direct = subparsers.add_parser(
-        'install',
-        passthrough=True,
-        help="Install packages and record (uses 'pip' backend by default)."
-    )
-    add_common_install_args(parser_install_direct)
-
-    # Uninstall (Defaults to pip)
-    parser_uninstall_direct = subparsers.add_parser(
-        'uninstall',
-        passthrough=True,
-        help="Uninstall packages and record (uses 'pip' backend by default)."
-    )
-    add_common_uninstall_args(parser_uninstall_direct)
-
-    # Replay (Defaults to pip)
-    parser_replay_direct = subparsers.add_parser(
-        'replay',
-        help="Replay installs from history or export (uses 'pip' backend by default)."
-    )
-    add_common_replay_args(parser_replay_direct)
-
-    # Export (Doesn't need backend choice, add directly)
-    parser_export = subparsers.add_parser(
-        'export',
-        help="Generate sequenced export file and requirements_frozen.txt.",
-        description="Reads history, checks current packages, and creates export files. Backend independent."
-    )
-    parser_export.add_argument(
-        "--output", "-o",
-        metavar="EXPORT_FILE",
-        help=f"Path to save the exported sequence file.",
-        default=get_export_path()
-    )
-
-    # --- Parse Arguments ---
-    args = parser.parse_args()
-
-    # --- Determine Effective Backend and Command ---
-    effective_backend = 'pip' # Default
-    actual_command = None
-
-    if args.backend_or_command in ['uv', 'pip']:
-        # Backend was specified first
-        effective_backend = args.backend_or_command
-        actual_command = args.command # The action is under the backend subparser
-    elif args.backend_or_command in ['install', 'uninstall', 'replay', 'export']:
-        # Direct command used, backend defaults to 'pip' for relevant commands
-        actual_command = args.backend_or_command
-        # effective_backend remains 'pip' unless command is 'export'
-    else:
-        # Should not happen with required=True, but defensive check
-        parser.error(f"Internal error: Could not determine command from '{args.backend_or_command}'. Please report this.")
-
-
-    # --- Execute Logic ---
-    history_file_to_use = args.file
-    exit_code = 0
+    args = build_parser().parse_args()
+    if args.command == "hook":
+        claude.run_hook()
+        sys.exit(0)
 
     try:
-        # --- Early exit if uv is required but unavailable ---
-        # Check only if uv is explicitly chosen for relevant commands
-        if effective_backend == 'uv' and actual_command in ['install', 'uninstall', 'replay']:
-            if not _is_uv_available():
-                 print(f"Error: Backend 'uv' was specified for command '{actual_command}', but 'uv' is not found in your PATH.", file=sys.stderr)
-                 print("Please install uv or use the 'pip' backend.", file=sys.stderr)
-                 sys.exit(1)
-
-        # --- Dispatch to appropriate function ---
-        if actual_command == "install":
-            # Pass effective_backend to recorder function
-            if not record_install(effective_backend, args.packages, pip_args=args.pip_args, history_path=history_file_to_use):
-                 exit_code = 1
-
-        elif actual_command == "uninstall":
-            # Pass effective_backend to recorder function
-            if not record_uninstall(effective_backend, args.packages, pip_args=args.pip_args, history_path=history_file_to_use):
-                 exit_code = 1
-
-        elif actual_command == "replay":
-            replay_target = args.from_export
-            # Pass effective_backend to recorder function
-            # Replay function prints its own errors/status
-            if not replay_install(
-                effective_backend, # Pass chosen backend
-                history_path=history_file_to_use if replay_target is None else None,
-                start_step=args.start,
-                end_step=args.end,
-                target_file=replay_target
-            ):
-                exit_code = 1
-
-        elif actual_command == "export":
-            # Export function handles its own errors/status printing
-            export_sequence(
-                history_path=history_file_to_use,
-                export_file_path=args.output
-            )
-
-    except Exception as e:
-        print(f"\nAn unexpected error occurred: {e}", file=sys.stderr)
-        # Consider adding traceback print here for debugging development versions
-        # import traceback
-        # traceback.print_exc()
-        exit_code = 1
-
-    sys.exit(exit_code)
+        with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
+            result = run(args)
+    except (PseqError, OSError, ValueError) as e:
+        result = {"ok": False, "error": str(e)}
+        print(f"Error: {e}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    sys.exit(0 if result["ok"] else 1)
 
 
 if __name__ == "__main__":

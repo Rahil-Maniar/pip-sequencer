@@ -2,28 +2,79 @@
 
 [![PyPI version](https://badge.fury.io/py/pip-sequencer.svg)](https://badge.fury.io/py/pip-sequencer)
 
-**Record, replay, and export pip/uv installation sequences with user-selectable backend to ensure consistent and reproducible Python environments, especially when package installation order is critical.**
+**A record of what you or your AI coding agent did to your Python environment, with undo.** Works with pip and uv.
+
+```console
+$ pseq init claude        # record everything Claude Code installs in this project
+$ pseq status             # see what changed, and what failed
+$ pseq rollback           # undo the last change, dependencies included
+```
+
+## For AI coding agents
+
+Agents try packages, abandon them, and leave their dependencies behind. Lockfiles don't tell you what was tried, what failed, or how to get back.
+
+### Set up Claude Code
+
+```bash
+uv tool install pip-sequencer   # or: pipx install pip-sequencer
+cd your-project
+pseq init claude
+```
+
+From the next session on, hooks compare the environment before and after each `pip` or `uv` command that Claude runs:
+
+* Every change is recorded in `.pip_sequence.json`, including upgraded and added dependencies.
+* A checkpoint is saved before each change, so `pseq rollback` can undo it.
+* Failed installs are recorded too, and Claude is told about them when the next session starts, so it doesn't have to repeat them.
+
+Claude's commands are never modified or blocked. The hooks go into your personal `.claude/settings.local.json`. Use `pseq init claude --shared` to put them into `.claude/settings.json` for everyone on the project (who then need `pseq` in their PATH), and `--remove` to remove them.
+
+Not recorded: installs that run in the background, inside scripts, or through `uv run`, poetry or conda. Run `pseq checkpoint` before those to be able to undo them.
+
+### Other agents
+
+Add this to your `AGENTS.md`:
+
+```markdown
+Install Python packages with `pseq install <package> --reason "<why>" --json` (or `pseq uv install ...`).
+Check `pseq status --json` for installs that failed before. Undo the last change with `pseq rollback --json`.
+```
+
+With `--json`, stdout contains only the result, and everything else goes to stderr. All commands exit with a nonzero code when they fail.
+
+## Undoing changes
+
+```bash
+pseq rollback --dry-run     # show what would change
+pseq rollback               # undo the last change; repeat to go further back
+pseq checkpoint before-ml   # save the current state under a name
+pseq rollback before-ml     # return to it, even after changes made without pseq
+pseq rollback -- --index-url https://download.pytorch.org/whl/cu121   # pass options to the installer
+```
+
+A rollback restores the exact version of every package. With pip 22.2+ or uv, it first checks that they can all still be installed, and otherwise changes nothing. `pip` and `pip-sequencer` themselves are left alone. Checkpoints are kept in `.pseq/`, which ignores itself in Git; the last 50 automatic ones are kept.
+
+## Which environment is used
+
+If pseq is installed in a virtual environment, it uses that one. Otherwise (e.g. after `uv tool install`), it uses the activated environment, or else the nearest `.venv` in the current directory or its parents. Choose another with `--python PATH`.
 
 ## Project description
 
 Standard `pip freeze > requirements.txt` captures the final state of your environment but loses the *history* and *sequence* of how packages were installed. In complex projects, the order in which packages are installed can sometimes affect dependency resolution, leading to subtle differences or "works on my machine" issues when setting up the environment elsewhere.
 
-### The Problem
-
-Standard `pip freeze > requirements.txt` captures the final state of your environment but loses the *history* and *sequence* of how packages were installed. In complex projects, the order in which packages are installed can sometimes affect dependency resolution, leading to subtle differences or "works on my machine" issues when setting up the environment elsewhere.
-
-### The Solution: `pip-sequencer`
-
 `pip-sequencer` (aliased as `pseq`) acts as a wrapper around `pip install`/`uninstall` or `uv pip install`/`uninstall`. It meticulously logs:
 
 * **Which packages you explicitly install** and the exact versions the backend (`pip` or `uv`) resolves for them.
-* **Which packages you explicitly uninstall**.
+* **Which packages you explicitly uninstall**, and which installs failed.
 * **The order** in which you perform these actions.
 
 This recorded history allows you to recreate the environment by replaying the installations *in the same sequence*, using the backend you choose, significantly increasing reproducibility.
 
 ## Key Features
 
+* **Undo:** Restores the environment to any checkpoint (`rollback` command).
+* **Agent Integration:** Records what Claude Code installs (`init claude` command).
 * **Sequential Recording:** Logs `install` and `uninstall` operations chronologically.
 * **Version Pinning:** Automatically records the installed version during `install` actions.
 * **User-Selectable Backend:** Choose to execute installs/uninstalls/replays using either `pip` (default) or `uv` (if installed).
@@ -62,7 +113,7 @@ pseq [BACKEND] ACTION [OPTIONS] [PACKAGES] [-- <backend_args>]
 
 * **`pseq`**: The command (or use `pip-sequencer`).
 * **`[BACKEND]`**: Optional. Specify `uv` or `pip`. If omitted, defaults to `pip` for actions that need a backend.
-* **`ACTION`**: Required. One of `install`, `uninstall`, `replay`, `export`.
+* **`ACTION`**: Required. One of `install`, `uninstall`, `rollback`, `replay`, `checkpoint`, `status`, `export`, `init`.
 * **`[OPTIONS]`**: Options specific to the `pseq` ACTION (e.g., `--from-export`, `--start`).
 * **`[PACKAGES]`**: Packages for `install`/`uninstall`.
 * **`-- <backend_args>`**: Optional. Arguments passed directly to the underlying `pip` or `uv pip` command (must come after `--`).
@@ -164,7 +215,7 @@ pseq uv replay --from-export --start 2
 ## Generated Files Explained
 
 * **.pip_sequence.json** (Default name)
-  * **Purpose:** Complete log of all recorded `install`/`uninstall` actions performed via `pseq`. Contains timestamps, original commands, and results (package==version for installs).
+  * **Purpose:** Complete log of all recorded `install`/`uninstall` actions performed via `pseq`. Contains timestamps, original commands, reasons, results, and failed installs. Credentials in URLs are removed.
   * **Handling:** **Commit this file to version control.** It's the source of truth for your project's setup history.
 
 * **pip_sequence_export.json** (Default name)
@@ -177,12 +228,12 @@ pseq uv replay --from-export --start 2
 
 ## Limitations & Considerations
 
-* **Requires Explicit Use:** Only tracks actions performed via `pseq` or `pip-sequencer` commands. Direct `pip` calls, `uv` calls outside `pseq`, editable installs (`pip install -e .`), or tools like `conda`, `poetry`, `pdm` are not tracked.
+* **What Is Tracked:** Only changes made via `pseq`, or by Claude Code after `pseq init claude`. Tools like `conda`, `poetry` and `pdm` are not tracked.
 * **Backend Availability:** Using the `uv` backend requires `uv` to be installed and accessible in the system's PATH. The tool will error if `uv` is requested but not found.
 * **Dependency Nuances:** While sequence helps, the chosen backend's (`pip` or `uv`) dependency resolution can still vary based on package availability changes on PyPI between recording and replay.
-* **Parsing Limitations:** Complex requirements (VCS links, URLs, local paths) might not have their versions perfectly auto-detected and recorded, although the install itself should proceed via the backend.
-* **Uninstall Tracking:** Only records the *request* to uninstall specific packages. It does not track precisely which dependencies the backend might have removed. Replay *does not* perform uninstalls.
-* **Export Scope:** `export` includes install steps only if the *explicitly* installed package from that step is still present. Dependencies installed implicitly are not included in the export sequence file (but are in `requirements_frozen.txt`).
+* **Rollback Sources:** Packages from another index than PyPI need the same index options for a rollback. Editable installs and local folders are reinstalled from the folder's current contents.
+* **Replay Scope:** Replay only installs. It skips recorded uninstalls and rollbacks, so use `export` first to reproduce the current state.
+* **Export Scope:** `export` includes the *explicitly* installed packages that are still present, at their current versions. Dependencies are only in `requirements_frozen.txt`.
 
 ## Contributing
 
