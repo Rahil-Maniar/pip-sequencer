@@ -1,15 +1,9 @@
-"""Helpers for reading package names from install arguments and the environment."""
-import importlib
+"""Helpers for reading package names from install arguments."""
 import os
 import re
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
-
-try:
-    from importlib import metadata as importlib_metadata
-except ImportError: # Python 3.7
-    import importlib_metadata
 
 # pip/uv options whose value is a separate argument, so it isn't mistaken for a package.
 # -r/--requirement is handled separately because its file is read for package names.
@@ -31,28 +25,20 @@ def normalize_name(name):
     return str(canonicalize_name(name))
 
 
-def get_installed_versions():
-    """Returns {normalized name: version} for the current environment."""
-    importlib.invalidate_caches() # Packages may have just changed in a subprocess
-    versions = {}
-    for dist in importlib_metadata.distributions():
-        name = dist.metadata["Name"]
-        if name: # Broken installs can have no name
-            versions.setdefault(normalize_name(name), dist.version)
-    return versions
+def parse_requested_names(args, cwd=""):
+    """Returns the normalized package names requested by install/uninstall arguments, in order.
 
-
-def parse_requested_names(args):
-    """Returns the normalized package names requested by install/uninstall arguments, in order."""
+    Requirements files are looked up relative to cwd.
+    """
     names = []
     args = iter(args)
     for arg in args:
         if arg in ("-r", "--requirement", "--requirements"):
-            names.extend(_names_from_file(next(args, "")))
+            names.extend(_names_from_file(next(args, ""), cwd))
         elif arg.startswith(("--requirement=", "--requirements=")):
-            names.extend(_names_from_file(arg.split("=", 1)[1]))
+            names.extend(_names_from_file(arg.split("=", 1)[1], cwd))
         elif arg.startswith("-r"):
-            names.extend(_names_from_file(arg[2:]))
+            names.extend(_names_from_file(arg[2:], cwd))
         elif arg in OPTIONS_WITH_VALUE:
             next(args, None)
         elif not arg.startswith("-"):
@@ -72,9 +58,10 @@ def _name_from_spec(spec):
     return [normalize_name(req.name)]
 
 
-def _names_from_file(path, seen=()):
+def _names_from_file(path, cwd, seen=()):
     """Returns the package names listed in a requirements file, following nested -r lines."""
-    path = os.path.abspath(path) if "://" not in path else path
+    if "://" not in path:
+        path = os.path.abspath(os.path.join(cwd, path))
     if path in seen:
         return []
     try:
@@ -89,10 +76,7 @@ def _names_from_file(path, seen=()):
         line = re.sub(r"(^|\s)#.*$", "", line).strip()
         nested = re.match(r"(?:-r|--requirement)(?:\s*=\s*|\s*)(.+)$", line)
         if nested:
-            nested_path = nested.group(1).strip()
-            if "://" not in nested_path:
-                nested_path = os.path.join(os.path.dirname(path), nested_path)
-            names.extend(_names_from_file(nested_path, seen + (path,)))
+            names.extend(_names_from_file(nested.group(1).strip(), os.path.dirname(path), seen + (path,)))
         elif line and not line.startswith("-"):
             # Drop per-requirement options such as --hash
             names.extend(_name_from_spec(re.split(r"\s--", line, maxsplit=1)[0].strip()))
