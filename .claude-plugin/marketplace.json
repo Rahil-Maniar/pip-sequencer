@@ -1,0 +1,12 @@
+{
+  "name": "pip-sequencer",
+  "owner": { "name": "Rahil-Maniar" },
+  "metadata": { "description": "Undo and history for the Python packages your AI agent installs." },
+  "plugins": [
+    {
+      "name": "pip-sequencer",
+      "source": "./plugin",
+      "description": "Teaches Claude to record pip and uv changes with pseq, and to undo the ones that break a project."
+    }
+  ]
+}
