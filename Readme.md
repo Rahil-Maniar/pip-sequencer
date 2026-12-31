@@ -10,6 +10,21 @@ $ pseq status             # see what changed, and what failed
 $ pseq rollback           # undo the last change, dependencies included
 ```
 
+Here, an upgrade breaks a Flask 2.2.2 app, and one command brings it back:
+
+```console
+$ pseq install werkzeug --reason "agent upgrade" -- --upgrade
+Successfully installed werkzeug-3.1.9
+$ python app.py
+ImportError: cannot import name 'url_quote' from 'werkzeug.urls'
+$ pseq rollback
+Successfully installed werkzeug-2.2.3
+$ python app.py
+app OK
+```
+
+**When you don't need it:** if your project has an up-to-date `uv.lock`, `git checkout` and `uv sync` already undo a bad install. pseq is for environments without one, such as pip projects and machine learning setups that are slow to rebuild. It also keeps what a lockfile doesn't: what was tried, why, and what failed.
+
 ## For AI coding agents
 
 Agents try packages, abandon them, and leave their dependencies behind. Lockfiles don't tell you what was tried, what failed, or how to get back.
@@ -32,13 +47,25 @@ Claude's commands are never modified or blocked. The hooks go into your personal
 
 Not recorded: installs that run in the background, inside scripts, or through `uv run`, poetry or conda. Run `pseq checkpoint` before those to be able to undo them.
 
+### Teach your agent when to use it
+
+The [pip-sequencer skill](https://github.com/Rahil-Maniar/pip-sequencer/blob/master/plugin/skills/pip-sequencer/SKILL.md) tells an agent when to check the history, save a checkpoint or roll back. In Claude Code, install it as a plugin:
+
+```bash
+claude plugin marketplace add Rahil-Maniar/pip-sequencer
+claude plugin install pip-sequencer@pip-sequencer
+```
+
+It contains instructions only, so run `pseq init claude` too if you want everything recorded automatically.
+
 ### Other agents
 
-Add this to your `AGENTS.md`:
+Copy the skill's folder to where your agent looks for skills, or add this to your `AGENTS.md`:
 
 ```markdown
+When a pip or uv install breaks imports or tests, run `pseq status --json` to see what changed and `pseq rollback --json` to undo it, instead of guessing at downgrades.
 Install Python packages with `pseq install <package> --reason "<why>" --json` (or `pseq uv install ...`).
-Check `pseq status --json` for installs that failed before. Undo the last change with `pseq rollback --json`.
+Check `pseq status --json` for installs that failed before.
 ```
 
 With `--json`, stdout contains only the result, and everything else goes to stderr. All commands exit with a nonzero code when they fail.
@@ -244,3 +271,7 @@ To contribute code:
 2. Create a feature branch.
 3. Make your changes and add tests if applicable.
 4. Submit a pull request.
+
+## License
+
+[MIT](https://github.com/Rahil-Maniar/pip-sequencer/blob/master/LICENSE)

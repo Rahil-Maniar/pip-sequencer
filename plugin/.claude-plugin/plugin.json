@@ -1,0 +1,10 @@
+{
+  "name": "pip-sequencer",
+  "version": "0.1.0",
+  "description": "Teaches Claude to record pip and uv changes with pseq, and to undo the ones that break a project.",
+  "author": { "name": "Rahil-Maniar" },
+  "homepage": "https://github.com/Rahil-Maniar/pip-sequencer",
+  "repository": "https://github.com/Rahil-Maniar/pip-sequencer",
+  "license": "MIT",
+  "keywords": ["python", "pip", "uv", "rollback", "undo", "virtualenv"]
+}

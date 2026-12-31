@@ -13,6 +13,7 @@ authors = [
 description = "Records what you or your AI coding agent install with pip and uv, and undoes it." # Short summary
 readme = "Readme.md" # Specifies the file to use for the long description on PyPI
 requires-python = ">=3.7"
+license = { text = "MIT" }
 classifiers = [
     # How mature is this project? Common values are
     #   3 - Alpha
