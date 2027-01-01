@@ -106,5 +106,8 @@ class PseqTestCase(unittest.TestCase):
         return {n: p["version"] for n, p in packages.items() if n not in ("pip", "setuptools")}
 
     def history(self):
+        """Returns the recorded steps, without the entry that describes the file."""
         with open(".pip_sequence.json", encoding="utf-8") as f:
-            return json.load(f)
+            about, *steps = json.load(f)
+        self.assertEqual((about["sequence"], about["action"]), (0, "about"))
+        return steps

@@ -1,5 +1,7 @@
 """Tests of the commands. Run all tests with: python -m unittest discover tests"""
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,6 +66,36 @@ class RecordTest(PseqTestCase):
         self.pseq_json("uninstall", "lib", "-y")
         self.assertEqual(self.installed(), {})
         self.assertEqual(self.history()[0]["uninstalled_requested"], ["lib"])
+
+    def test_history_explains_itself(self):
+        # As written by versions before 0.8
+        write(".pip_sequence.json", [{"sequence": 1, "action": "install", "command": ["old"], "installed": []}])
+        self.assertEqual(self.pseq_json("install", "lib")["sequence"], 2)
+        self.pseq_json("uninstall", "lib")
+        with open(".pip_sequence.json", encoding="utf-8") as f:
+            entries = json.load(f)
+        self.assertIn("pseq rollback", entries[0]["about"])
+        self.assertEqual([e["sequence"] for e in entries], [0, 1, 2, 3])
+        self.assertEqual([e["sequence"] for e in self.pseq_json("status")["recent"]], [1, 2, 3])
+
+    def test_says_how_to_undo_only_if_something_changed(self):
+        self.assertIn("pseq rollback", self.pseq("install", "lib", "--python", self.venv))
+        self.assertNotIn("pseq rollback", self.pseq("install", "lib", "--python", self.venv))
+
+    def test_undo_hint_is_for_the_same_environment_and_file(self):
+        def hint(output, start):
+            line = next(line for line in output.splitlines() if start in line)
+            return shlex.split(line.split("run: pseq ")[1].split(" (add")[0])
+
+        # As if pseq would use another environment by default
+        with mock.patch.object(environment, "_is_tool_environment", lambda: True):
+            undo = hint(self.pseq("-f", "my history.json", "install", "lib", "--python", self.venv), "To undo")
+            reverse = hint(self.pseq(*undo), "To reverse")
+            self.assertEqual(self.installed(), {})
+            self.pseq(*reverse)
+            self.assertEqual(self.installed(), {"lib": "1.0"})
+            with mock.patch.dict(os.environ, {"VIRTUAL_ENV": self.venv}):
+                self.assertEqual(hint(self.pseq("install", "one"), "To undo"), ["rollback"])
 
     def test_unreadable_history_is_kept(self):
         write(".pip_sequence.json", "[broken")
@@ -134,6 +166,45 @@ class RollbackTest(PseqTestCase):
             self.assertEqual(self.installed(), {"lib": "1.0", "app": "2.0", "one": "1.0"})
         self.pseq_json("rollback", "--", "--find-links", self.wheels)
         self.assertEqual(self.installed(), {"lib": "1.0", "app": "1.0"})
+
+    def test_stops_a_check_that_takes_too_long(self):
+        self.pip("install", "app==1.0")
+        self.pseq_json("install", "app==2.0")
+        with mock.patch.dict(os.environ, {"PSEQ_CHECK_TIMEOUT": "0.01"}):
+            self.assertIn("didn't finish", self.pseq_json("rollback", expect=1)["error"])
+        self.assertEqual(self.installed(), {"lib": "1.0", "app": "2.0"})
+
+    def test_works_when_pip_is_sandboxed(self):
+        with mock.patch.object(environment, "_is_sandboxed", lambda python: True):
+            self.pseq_json("install", "app==1.0")
+            self.pseq_json("install", "app==2.0")
+            self.pseq_json("rollback")
+            self.assertEqual(self.installed(), {"lib": "1.0", "app": "1.0"})
+            self.assertIn("missing", self.pseq_json("install", "missing", expect=1)["error"])
+
+    def test_sandbox_fix_reaches_the_processes_that_pip_starts(self):
+        # Like pip's isolated builds, which replace PYTHONPATH and have a sitecustomize of their own
+        os.mkdir("build")
+        write("build/sitecustomize.py", "import builtins; builtins.build_ran = True")
+        write("child.py", "import os, tempfile; print(build_ran, os.mkdir.__name__, tempfile.TMP_MAX)")
+        write("parent.py", "import os, subprocess, sys; "
+                           "subprocess.run([sys.executable, 'child.py'], env=dict(os.environ, PYTHONPATH='build'), check=True)")
+        output = subprocess.check_output(
+            [self.python, "parent.py"], env=dict(os.environ, PYTHONPATH=environment._SANDBOX_FIX_DIR))
+        self.assertEqual(output.split(), [b"True", b"_mkdir", b"100"])
+
+    @unittest.skipUnless(os.name == "nt", "pip only hangs on Windows")
+    def test_detects_a_sandbox(self):
+        environment._is_sandboxed.cache_clear()
+        self.addCleanup(environment._is_sandboxed.cache_clear)
+        self.assertFalse(environment._is_sandboxed(self.python))
+        environment._is_sandboxed.cache_clear()
+        os.mkdir("locked")
+        user = subprocess.check_output(["whoami"]).decode().strip()
+        subprocess.run(["icacls", "locked", "/deny", user + ":(WD)"], check=True, stdout=subprocess.DEVNULL)
+        self.addCleanup(subprocess.run, ["icacls", os.path.abspath("locked"), "/remove:d", user], stdout=subprocess.DEVNULL)
+        with mock.patch.dict(os.environ, {"PIP_CACHE_DIR": os.path.abspath("locked")}):
+            self.assertTrue(environment._is_sandboxed(self.python))
 
     def test_restores_packages_from_files(self):
         self.pip("install", os.path.join(self.wheels, "lib-1.0-py3-none-any.whl"))

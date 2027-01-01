@@ -1,6 +1,6 @@
 ---
 name: pip-sequencer
-description: Fix a Python environment that a package change broke. Use FIRST, before guessing which version to downgrade, on an ImportError, ModuleNotFoundError, version conflict or failing test in code that worked before, or after any pip or uv install, upgrade or uninstall went wrong. Shows what changed and restores the exact earlier versions with pseq. Also use to undo or explain package changes, or to save a state before a risky upgrade.
+description: Fix a Python environment that a package change broke. Use FIRST, before guessing which version to downgrade, on an ImportError, ModuleNotFoundError, version conflict or failing test in code that worked before, or after any pip or uv install, upgrade or uninstall went wrong. Shows what changed and restores the exact earlier versions with pseq. Also use to undo or explain package changes, or to snapshot a virtualenv before a risky upgrade and roll it back.
 ---
 
 # Undo and track Python package changes
@@ -16,7 +16,7 @@ description: Fix a Python environment that a package change broke. Use FIRST, be
 ## An install broke something
 
 1. `pseq status --json` shows recent changes, failed installs and checkpoints.
-2. `pseq rollback --dry-run` shows what undoing the last change would do.
+2. `pseq rollback --dry-run --json` shows exactly what undoing the last change would install and remove, without doing it.
 3. `pseq rollback` undoes it, dependencies included. Repeat to go further back, or pass a checkpoint ID or name.
 4. Run the import or test that failed, to confirm the fix.
 

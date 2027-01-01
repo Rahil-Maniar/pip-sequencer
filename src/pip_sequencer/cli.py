@@ -114,12 +114,13 @@ def add_backend_actions(subparsers, backend):
 def build_parser():
     parser = PseqArgumentParser(
         prog="pseq",
-        description="Record, undo, replay and export pip/uv package changes.",
+        description="Snapshot a Python virtualenv, record its pip/uv changes, and roll them back.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   pseq install requests              # Install using pip (default)
   pseq uv install flask              # Install using uv
-  pseq rollback                      # Undo the last change
+  pseq rollback --dry-run --json     # Preview undoing the last change
+  pseq rollback                      # Undo it, restoring the exact earlier versions
   pseq status                        # Show changes, failures and checkpoints
   pseq init claude                   # Record what Claude Code installs
   pseq export -o my_sequence.json    # Export the current state
