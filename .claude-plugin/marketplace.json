@@ -1,12 +1,12 @@
 {
   "name": "pip-sequencer",
   "owner": { "name": "Rahil-Maniar" },
-  "metadata": { "description": "Undo and history for the Python packages your AI agent installs." },
+  "metadata": { "description": "Undo pip and uv installs: snapshot and roll back Python virtualenvs." },
   "plugins": [
     {
       "name": "pip-sequencer",
       "source": "./plugin",
-      "description": "Teaches Claude to record pip and uv changes with pseq, and to undo the ones that break a project."
+      "description": "Teaches the agent to record pip and uv changes with pseq, and to roll back the ones that break a virtualenv."
     }
   ]
 }

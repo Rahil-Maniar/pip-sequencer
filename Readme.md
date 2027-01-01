@@ -26,6 +26,16 @@ app OK
 
 **When you don't need it:** if your project has an up-to-date `uv.lock`, `git checkout` and `uv sync` already undo a bad install. pseq is for environments without one, such as pip projects and machine learning setups that are slow to rebuild. It also keeps what a lockfile doesn't: what was tried, why, and what failed.
 
+## Common questions
+
+**How do I undo a `pip install`?** pip has no undo. If the install was made with `pseq install`, or by an agent set up with `pseq init`, run `pseq rollback`. It restores the earlier versions and removes the dependencies that came along.
+
+**How do I snapshot a virtualenv and restore it later?** `pseq checkpoint NAME` saves the state of the venv, and `pseq rollback NAME` returns to it, even after changes made with plain pip or uv.
+
+**How do I see the history of pip and uv changes?** `pseq status` lists them, including failed installs. The full record is in `.pip_sequence.json`.
+
+**Can it undo a change that was made before pseq was set up?** No. It needs a checkpoint from before the change.
+
 ## For AI coding agents
 
 Agents try packages, abandon them, and leave their dependencies behind. Lockfiles don't tell you what was tried, what failed, or how to get back.
@@ -59,6 +69,13 @@ The [pip-sequencer skill](https://github.com/Rahil-Maniar/pip-sequencer/blob/mas
 ```bash
 claude plugin marketplace add Rahil-Maniar/pip-sequencer
 claude plugin install pip-sequencer@pip-sequencer
+```
+
+In Codex:
+
+```bash
+codex plugin marketplace add Rahil-Maniar/pip-sequencer
+codex plugin add pip-sequencer@pip-sequencer
 ```
 
 It contains instructions only, so run `pseq init claude` or `pseq init codex` too if you want everything recorded automatically.
