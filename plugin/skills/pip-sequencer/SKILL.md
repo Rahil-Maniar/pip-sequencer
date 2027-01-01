@@ -37,11 +37,11 @@ pseq checkpoint before-upgrade
 pseq rollback before-upgrade
 ```
 
-If the project was set up with `pseq init claude`, Claude Code's plain `pip` and `uv` commands are recorded already, so don't wrap them.
+If the project was set up with `pseq init claude` or `pseq init codex`, that agent's plain `pip` and `uv` commands are recorded already, so don't wrap them. In Codex's sandbox on Windows, plain pip can hang, but `pseq install` and `pseq rollback` work.
 
 ## Good to know
 
 - Without `--python PATH`, pseq uses the activated environment, or else the nearest `.venv`. Check the environment that `status` reports before rolling back.
 - With `--json`, stdout holds only the result. A nonzero exit code means the command failed.
 - Pass installer options after `--`, for example `pseq install torch -- --index-url URL`. A rollback of those packages needs the same option.
-- `pseq init claude` changes the project's Claude Code settings. Suggest it to the user, and run it only if they agree.
+- `pseq init claude` and `pseq init codex` change the project's settings for that agent. Suggest it to the user, and run it only if they agree.

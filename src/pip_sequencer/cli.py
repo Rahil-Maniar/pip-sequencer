@@ -4,7 +4,7 @@ import contextlib
 import json
 import sys
 
-from . import claude, recorder
+from . import agents, recorder
 from .environment import PseqError
 from .history import get_export_path, get_history_path
 
@@ -122,7 +122,7 @@ def build_parser():
   pseq rollback --dry-run --json     # Preview undoing the last change
   pseq rollback                      # Undo it, restoring the exact earlier versions
   pseq status                        # Show changes, failures and checkpoints
-  pseq init claude                   # Record what Claude Code installs
+  pseq init claude                   # Record what Claude Code installs (or: pseq init codex)
   pseq export -o my_sequence.json    # Export the current state
   pseq replay --from-export my_sequence.json
 """,
@@ -151,14 +151,14 @@ def build_parser():
     add_common_options(export)
 
     init = subparsers.add_parser("init", help="Record the package changes of a coding agent automatically.")
-    init.add_argument("agent", choices=["claude"], help="The agent to set up, in the current project.")
+    init.add_argument("agent", choices=list(agents.AGENTS), help="The agent to set up, in the current project.")
     init.add_argument("--shared", action="store_true",
-                      help="Use .claude/settings.json, to be committed, instead of your own settings.local.json.")
+                      help="Write settings that can be committed, for everyone who has pseq in their PATH.")
     init.add_argument("--remove", action="store_true", help="Remove the hooks again.")
     init.add_argument("--json", action="store_true", help="Print the result as JSON.")
 
     hook = subparsers.add_parser("hook", description="Called by the hooks that 'pseq init' sets up.")
-    hook.add_argument("agent", choices=["claude"])
+    hook.add_argument("agent", choices=list(agents.AGENTS))
     return parser
 
 
@@ -179,7 +179,7 @@ def run(args):
         return recorder.status(args.file, args.python, args.limit)
     if args.command == "export":
         return recorder.export_sequence(args.file, args.output, args.python)
-    return claude.init_claude(args.shared, args.remove)
+    return agents.init_agent(args.agent, args.shared, args.remove)
 
 
 def main():
@@ -190,7 +190,7 @@ def main():
 
     args = build_parser().parse_args()
     if args.command == "hook":
-        claude.run_hook()
+        agents.run_hook(args.agent)
         sys.exit(0)
 
     try:

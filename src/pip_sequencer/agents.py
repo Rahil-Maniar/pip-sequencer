@@ -1,4 +1,4 @@
-"""Claude Code integration: records the package changes an agent makes.
+"""Claude Code and Codex integration: records the package changes an agent makes.
 
 Hooks run before and after each shell command. For commands that change packages, they
 compare the environment before and after, so the agent's command itself is never modified.
@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import sysconfig
@@ -19,13 +20,28 @@ from .history import HISTORY_FILE_NAME, add_history_entry, load_history, write_j
 from .packages import parse_requested_names
 from .recorder import unresolved_failures
 
-HOOK_ARGS = ["hook", "claude"]
-SHELL_TOOLS = "Bash|PowerShell"
-HOOK_EVENTS = {
-    "SessionStart": None,
-    "PreToolUse": SHELL_TOOLS,
-    "PostToolUse": SHELL_TOOLS,
-    "PostToolUseFailure": SHELL_TOOLS,
+# "events" maps the hook events to the tools that they are for
+AGENTS = {
+    "claude": {
+        "name": "Claude Code",
+        "source": "claude-code",
+        "settings": os.path.join(".claude", "settings.local.json"),
+        "shared_settings": os.path.join(".claude", "settings.json"),
+        "events": {
+            "SessionStart": None,
+            "PreToolUse": "Bash|PowerShell",
+            "PostToolUse": "Bash|PowerShell",
+            "PostToolUseFailure": "Bash|PowerShell",
+        },
+    },
+    "codex": {
+        "name": "Codex",
+        "source": "codex",
+        "settings": os.path.join(".codex", "hooks.json"),
+        "shared_settings": os.path.join(".codex", "hooks.json"),
+        # Codex calls every shell Bash, and has no separate event for failures
+        "events": {"SessionStart": None, "PreToolUse": "Bash", "PostToolUse": "Bash"},
+    },
 }
 INSTALL_ACTIONS = ("install", "add", "sync")
 UNINSTALL_ACTIONS = ("uninstall", "remove")
@@ -204,22 +220,44 @@ def find_package_commands(text, cwd, powershell=False):
 
 # --- Hooks ---
 
-def run_hook():
+def _project_directory(agent, event):
+    """Returns the directory that the history belongs in."""
+    cwd = event.get("cwd") or os.getcwd()
+    if agent == "claude":
+        return os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+    # Codex can be started in a subdirectory, and uses the hooks of the directories above it
+    directory = cwd
+    while True:
+        if os.path.exists(os.path.join(directory, AGENTS[agent]["settings"])) \
+                or os.path.exists(os.path.join(directory, ".git")):
+            return directory
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return cwd
+        directory = parent
+
+
+def _uses_powershell(agent, event):
+    if agent == "codex": # Doesn't tell
+        return os.name == "nt"
+    return event.get("tool_name") == "PowerShell"
+
+
+def run_hook(agent):
     """Handles a hook call. Never fails, so that a problem here can't disturb the agent."""
     history_path = None
     try:
         event = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-        project = os.environ.get("CLAUDE_PROJECT_DIR") or event.get("cwd") or os.getcwd()
-        history_path = os.path.join(project, HISTORY_FILE_NAME)
+        history_path = os.path.join(_project_directory(agent, event), HISTORY_FILE_NAME)
         name = event.get("hook_event_name")
         message = None
         with contextlib.redirect_stdout(sys.stderr): # Claude Code interprets stdout
             if name == "SessionStart":
-                message = _session_context(history_path)
+                message = _session_context(agent, history_path)
             elif name == "PreToolUse":
-                _before_command(event, history_path)
+                _before_command(agent, event, history_path)
             elif name in ("PostToolUse", "PostToolUseFailure"):
-                _after_command(event, history_path)
+                _after_command(agent, event, history_path)
         if message:
             print(message)
     except Exception:
@@ -229,10 +267,16 @@ def run_hook():
                     f.write(f"--- {time.ctime()}\n{traceback.format_exc()}")
 
 
-def _session_context(history_path):
+def _session_context(agent, history_path):
     pseq = "pseq" if shutil.which("pseq") else f'"{sys.executable}" -m pip_sequencer'
+    if agent == "codex" and os.name == "nt" and pseq != "pseq":
+        pseq = "& " + pseq
+    usage = "keep using pip or uv as usual."
+    if agent == "codex" and os.name == "nt":
+        usage = (f"install packages with '{pseq} install PACKAGE', because plain pip and uv can hang or be denied "
+                 "access in Codex's sandbox on Windows.")
     lines = [
-        "Python package changes in this project are recorded automatically by pseq; keep using pip or uv as usual.",
+        f"Python package changes in this project are recorded automatically by pseq; {usage}",
         f"To undo the last package change, dependencies included: {pseq} rollback (preview with --dry-run). "
         f"To see recent changes and checkpoints: {pseq} status --json",
     ]
@@ -250,11 +294,11 @@ def _pending_path(event, history_path):
     return os.path.join(state_dir(history_path), f"pending-{call_id}.json")
 
 
-def _before_command(event, history_path):
+def _before_command(agent, event, history_path):
     command = (event.get("tool_input") or {}).get("command") or ""
     if not re.search(r"\b(pip|uv)", command): # Keep unrelated commands fast
         return
-    found = find_package_commands(command, event.get("cwd") or os.getcwd(), event.get("tool_name") == "PowerShell")
+    found = find_package_commands(command, event.get("cwd") or os.getcwd(), _uses_powershell(agent, event))
     if not found:
         return
 
@@ -284,7 +328,7 @@ def _remove_stale_pending(directory):
             os.remove(path)
 
 
-def _after_command(event, history_path):
+def _after_command(agent, event, history_path):
     path = _pending_path(event, history_path)
     if not os.path.exists(path):
         return
@@ -298,10 +342,10 @@ def _after_command(event, history_path):
     output = event.get("error") or (response if isinstance(response, str) else "")
     failed = event["hook_event_name"] == "PostToolUseFailure"
     for target in pending:
-        _record_target(target, output, failed, history_path)
+        _record_target(target, output, failed, history_path, AGENTS[agent]["source"])
 
 
-def _record_target(target, output, failed, history_path):
+def _record_target(target, output, failed, history_path, source):
     commands = target["commands"]
     installs = [c for c in commands if c["action"] == "install"]
     after = snapshot(target["python"])["packages"] if os.path.exists(target["python"]) else {}
@@ -311,7 +355,7 @@ def _record_target(target, output, failed, history_path):
     if failed and not error and commands[0]["alone"]:
         error = summarize_error(output)
 
-    details = {"changes": changes, "checkpoint": target["checkpoint"], "source": "claude-code", "error": error}
+    details = {"changes": changes, "checkpoint": target["checkpoint"], "source": source, "error": error}
     if changes["added"] or changes["changed"]:
         action = "install"
         names = [n for c in installs for n in c["requested"] if n in after]
@@ -341,14 +385,37 @@ def _pseq_command():
     return (script, []) if script else (sys.executable, ["-m", "pip_sequencer"])
 
 
-def _is_our_hook(hook):
-    return isinstance(hook, dict) and (hook.get("args") or [])[-2:] == HOOK_ARGS
+def _shell_command(words):
+    """Joins words for the shell that Codex runs hooks with. On Windows that is PowerShell."""
+    if os.name != "nt":
+        return " ".join(map(shlex.quote, words))
+    if re.match(r"^[\w:\\.-]+$", words[0]):
+        return " ".join(words)
+    # PowerShell only runs a quoted path after an &
+    return " ".join(["&", "'" + words[0].replace("'", "''") + "'"] + words[1:])
 
 
-def init_claude(shared=False, remove=False, directory=None):
-    """Adds the hooks to a project's Claude Code settings, or removes them, keeping everything else."""
-    file_name = "settings.json" if shared else "settings.local.json"
-    path = os.path.join(directory or os.getcwd(), ".claude", file_name)
+def _hook_definition(agent, shared):
+    # Shared settings must work on other machines, so they rely on pseq being in the PATH
+    command, args = ("pseq", []) if shared else _pseq_command()
+    args = args + ["hook", agent]
+    if agent == "codex": # Has no separate arguments
+        return {"type": "command", "command": _shell_command([command] + args), "timeout": 30}
+    return {"type": "command", "command": command, "args": args, "timeout": 30}
+
+
+def _is_our_hook(hook, agent):
+    if not isinstance(hook, dict):
+        return False
+    if agent == "codex":
+        return bool(re.search(r"(pseq(\.exe)?|pip_sequencer)['\"]? hook codex$", hook.get("command") or ""))
+    return (hook.get("args") or [])[-2:] == ["hook", agent]
+
+
+def init_agent(agent, shared=False, remove=False, directory=None):
+    """Adds the hooks to a project's settings for an agent, or removes them, keeping everything else."""
+    info = AGENTS[agent]
+    path = os.path.join(directory or os.getcwd(), info["shared_settings" if shared else "settings"])
     settings = {}
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8-sig") as f:
@@ -361,17 +428,15 @@ def init_claude(shared=False, remove=False, directory=None):
     # Remove our hooks first, so that running this again updates them
     hooks = settings.get("hooks", {})
     for event in list(hooks):
-        groups = [dict(g, hooks=[h for h in g.get("hooks", []) if not _is_our_hook(h)]) for g in hooks[event]]
+        groups = [dict(g, hooks=[h for h in g.get("hooks", []) if not _is_our_hook(h, agent)]) for g in hooks[event]]
         hooks[event] = [group for group in groups if group["hooks"]]
         if not hooks[event]:
             del hooks[event]
 
     if not remove:
-        # Shared settings must work on other machines, so they rely on pseq being in the PATH
-        command, args = ("pseq", []) if shared else _pseq_command()
-        for event, matcher in HOOK_EVENTS.items():
+        for event, matcher in info["events"].items():
             group = {"matcher": matcher} if matcher else {}
-            group["hooks"] = [{"type": "command", "command": command, "args": args + HOOK_ARGS, "timeout": 30}]
+            group["hooks"] = [_hook_definition(agent, shared)]
             hooks.setdefault(event, []).append(group)
     if hooks:
         settings["hooks"] = hooks
@@ -385,8 +450,13 @@ def init_claude(shared=False, remove=False, directory=None):
         print(f"Removed the pseq hooks from {path}")
     else:
         print(f"Added the pseq hooks to {path}")
-        print(f"Claude Code will now record its pip and uv changes to {HISTORY_FILE_NAME}, from its next session.")
+        print(f"{info['name']} will now record its pip and uv changes to {HISTORY_FILE_NAME}, from its next session.")
+        if agent == "codex":
+            print("Codex runs new hooks only after you approve them: start it in this project, trust the project if "
+                  "asked, and review the hooks with /hooks.")
+            if not shared:
+                print("The file contains a path on this computer. To commit it, use --shared instead.")
         if shared:
-            print("Everyone who uses this project with Claude Code needs pseq in their PATH, "
+            print(f"Everyone who uses this project with {info['name']} needs pseq in their PATH, "
                   "e.g. with: uv tool install pip-sequencer")
-    return {"ok": True, "action": "init", "file": path, "removed": remove}
+    return {"ok": True, "action": "init", "agent": agent, "file": path, "removed": remove}

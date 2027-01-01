@@ -1,4 +1,4 @@
-"""Tests of the Claude Code integration."""
+"""Tests of the Claude Code and Codex integration."""
 import io
 import json
 import os
@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from helpers import PseqTestCase, write
-from pip_sequencer.claude import find_package_commands, split_commands
+from pip_sequencer.agents import _shell_command, find_package_commands, split_commands
 from pip_sequencer.environment import venv_python
 
 
@@ -56,18 +56,21 @@ class ParsingTest(unittest.TestCase):
                     self.assertEqual(find_package_commands(text, cwd), [])
 
 
-class HookTest(PseqTestCase):
-    def hook(self, name, **event):
-        event.update(hook_event_name=name, cwd=self.dir)
+class AgentTestCase(PseqTestCase):
+    def hook(self, name, agent="claude", cwd=None, **event):
+        """Calls the hook like an agent does, and returns what it tells the agent."""
+        event.update(hook_event_name=name, cwd=cwd or self.dir)
         stdin = mock.Mock(buffer=io.BytesIO(json.dumps(event).encode("utf-8")))
         with mock.patch("sys.stdin", stdin):
-            output = self.pseq("hook", "claude")
+            output = self.pseq("hook", agent)
         log = os.path.join(".pseq", "hook-errors.log")
         if os.path.exists(log):
             with open(log, encoding="utf-8") as f:
                 self.fail(f.read())
         return output
 
+
+class ClaudeHookTest(AgentTestCase):
     def agent_runs(self, args, suffix=""):
         """Simulates Claude Code running pip, piped through suffix."""
         call = {"tool_name": "Bash", "tool_use_id": "toolu_1",
@@ -127,7 +130,74 @@ class HookTest(PseqTestCase):
             self.pseq("hook", "claude")
 
 
-class InitTest(PseqTestCase):
+class CodexHookTest(AgentTestCase):
+    def setUp(self):
+        super().setUp()
+        self.pseq("init", "codex")
+        os.mkdir("sub")
+        # Left over if Codex was started by Claude Code
+        env = mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": os.path.join(self.dir, "sub")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def codex_runs(self, args):
+        """Simulates Codex running pip in a session that was started in a subdirectory."""
+        # On Windows, Codex uses PowerShell, even though it says Bash
+        command = f"& '{self.python}' -m pip {args}" if os.name == "nt" else f"'{self.python}' -m pip {args}"
+        call = {"cwd": os.path.join(self.dir, "sub"), "tool_name": "Bash", "tool_use_id": "exec-1", "tool_input": {"command": command}}
+        self.assertEqual(self.hook("PreToolUse", "codex", **call), "")
+        output = self.pip(*args.split(), check=False)
+        # There is no exit code, and no separate event for failures
+        self.assertEqual(self.hook("PostToolUse", "codex", tool_response=output, **call), "")
+
+    def test_records_undoes_and_reports(self):
+        self.codex_runs("install app==1.0")
+        self.codex_runs("install missing")
+        install, failure = self.history()
+        self.assertEqual((install["action"], install["source"]), ("install", "codex"))
+        self.assertEqual(install["changes"]["added"], {"app": "1.0", "lib": "1.0"})
+        self.assertEqual((failure["action"], failure["requested"]), ("install_failed", ["missing"]))
+        context = self.hook("SessionStart", "codex", cwd=os.path.join(self.dir, "sub"), source="startup")
+        self.assertIn("rollback", context)
+        self.assertIn("- missing: ", context)
+        self.assertEqual(os.listdir("sub"), [])
+        self.pseq_json("rollback")
+        self.assertEqual(self.installed(), {})
+
+
+class CodexInitTest(PseqTestCase):
+    def read(self):
+        with open(os.path.join(".codex", "hooks.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_keeps_other_hooks(self):
+        other = {"description": "x", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}]}}
+        os.mkdir(".codex")
+        write(".codex/hooks.json", other)
+        self.assertIn("/hooks", self.pseq("init", "codex"))
+        hooks = self.read()
+        self.assertEqual(hooks["description"], "x")
+        self.assertEqual({event: len(groups) for event, groups in hooks["hooks"].items()},
+                         {"SessionStart": 1, "PreToolUse": 2, "PostToolUse": 1})
+        self.pseq("init", "codex") # Again
+        self.assertEqual(self.read(), hooks)
+        self.pseq("init", "codex", "--shared") # Replaces them, because the file is the same
+        self.assertEqual(self.read()["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "pseq hook codex")
+        self.pseq("init", "codex", "--remove")
+        self.assertEqual(self.read(), other)
+
+    def test_command_works_in_the_shell(self):
+        name = "it's here"
+        os.mkdir(name)
+        write(os.path.join(name, "run.cmd" if os.name == "nt" else "run"), "echo %1 %2" if os.name == "nt" else "#!/bin/sh\necho $1 $2\n")
+        path = os.path.join(self.dir, name, "run.cmd" if os.name == "nt" else "run")
+        os.chmod(path, 0o755)
+        shell = ["powershell", "-NoProfile", "-Command"] if os.name == "nt" else ["sh", "-c"]
+        output = subprocess.check_output(shell + [_shell_command([path, "hook", "codex"])]).decode()
+        self.assertEqual(output.strip().splitlines()[-1], "hook codex")
+
+
+class ClaudeInitTest(PseqTestCase):
     def read(self, name="settings.local.json"):
         with open(os.path.join(".claude", name), encoding="utf-8") as f:
             return json.load(f)
