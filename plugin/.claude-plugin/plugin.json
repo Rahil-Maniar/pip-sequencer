@@ -1,6 +1,6 @@
 {
   "name": "pip-sequencer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Teaches Claude to record pip and uv changes with pseq, and to undo the ones that break a project.",
   "author": { "name": "Rahil-Maniar" },
   "homepage": "https://github.com/Rahil-Maniar/pip-sequencer",

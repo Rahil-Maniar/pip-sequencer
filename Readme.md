@@ -5,7 +5,7 @@
 **Snapshot and roll back Python virtualenvs.** pip-sequencer (`pseq`) records the pip and uv changes that you or your AI coding agent make, and restores the exact earlier versions when one breaks something.
 
 ```console
-$ pseq init claude        # record everything Claude Code installs in this project
+$ pseq init claude        # record everything Claude Code installs in this project (or: pseq init codex)
 $ pseq status             # see what changed, and what failed
 $ pseq rollback --dry-run # preview undoing the last change (add --json for agents)
 $ pseq rollback           # undo it, dependencies included
@@ -30,21 +30,25 @@ app OK
 
 Agents try packages, abandon them, and leave their dependencies behind. Lockfiles don't tell you what was tried, what failed, or how to get back.
 
-### Set up Claude Code
+### Set up Claude Code or Codex
 
 ```bash
 uv tool install pip-sequencer   # or: pipx install pip-sequencer
 cd your-project
-pseq init claude
+pseq init claude                # or: pseq init codex
 ```
 
-From the next session on, hooks compare the environment before and after each `pip` or `uv` command that Claude runs:
+From the next session on, hooks compare the environment before and after each `pip` or `uv` command that the agent runs:
 
 * Every change is recorded in `.pip_sequence.json`, including upgraded and added dependencies.
 * A checkpoint is saved before each change, so `pseq rollback` can undo it.
-* Failed installs are recorded too, and Claude is told about them when the next session starts, so it doesn't have to repeat them.
+* Failed installs are recorded too, and the agent is told about them when its next session starts, so it doesn't have to repeat them.
 
-Claude's commands are never modified or blocked. The hooks go into your personal `.claude/settings.local.json`. Use `pseq init claude --shared` to put them into `.claude/settings.json` for everyone on the project (who then need `pseq` in their PATH), and `--remove` to remove them.
+The agent's commands are never modified or blocked.
+
+**Claude Code:** The hooks go into your personal `.claude/settings.local.json`. Use `pseq init claude --shared` to put them into `.claude/settings.json` for everyone on the project (who then need `pseq` in their PATH), and `--remove` to remove them.
+
+**Codex:** The hooks go into `.codex/hooks.json`. Codex only runs them after you approve them: start it in the project, trust the project if asked, and review the hooks with `/hooks`. To commit the file, use `pseq init codex --shared`, because otherwise it contains a path on your computer. `--remove` removes the hooks. On Windows, plain `pip` can hang in Codex's sandbox, so Codex is told to use `pseq install` there.
 
 Not recorded: installs that run in the background, inside scripts, or through `uv run`, poetry or conda. Run `pseq checkpoint` before those to be able to undo them.
 
@@ -57,7 +61,7 @@ claude plugin marketplace add Rahil-Maniar/pip-sequencer
 claude plugin install pip-sequencer@pip-sequencer
 ```
 
-It contains instructions only, so run `pseq init claude` too if you want everything recorded automatically.
+It contains instructions only, so run `pseq init claude` or `pseq init codex` too if you want everything recorded automatically.
 
 ### Other agents
 
@@ -104,7 +108,7 @@ This recorded history allows you to recreate the environment by replaying the in
 ## Key Features
 
 * **Undo:** Restores the environment to any checkpoint (`rollback` command).
-* **Agent Integration:** Records what Claude Code installs (`init claude` command).
+* **Agent Integration:** Records what Claude Code and Codex install (`init` command).
 * **Sequential Recording:** Logs `install` and `uninstall` operations chronologically.
 * **Version Pinning:** Automatically records the installed version during `install` actions.
 * **User-Selectable Backend:** Choose to execute installs/uninstalls/replays using either `pip` (default) or `uv` (if installed).
@@ -259,7 +263,7 @@ pseq uv replay --from-export --start 2
 
 ## Limitations & Considerations
 
-* **What Is Tracked:** Only changes made via `pseq`, or by Claude Code after `pseq init claude`. Tools like `conda`, `poetry` and `pdm` are not tracked.
+* **What Is Tracked:** Only changes made via `pseq`, or by Claude Code or Codex after `pseq init`. Tools like `conda`, `poetry` and `pdm` are not tracked.
 * **Backend Availability:** Using the `uv` backend requires `uv` to be installed and accessible in the system's PATH. The tool will error if `uv` is requested but not found.
 * **Dependency Nuances:** While sequence helps, the chosen backend's (`pip` or `uv`) dependency resolution can still vary based on package availability changes on PyPI between recording and replay.
 * **Rollback Sources:** Packages from another index than PyPI need the same index options for a rollback. Editable installs and local folders are reinstalled from the folder's current contents.

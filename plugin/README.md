@@ -8,4 +8,4 @@ The skill needs the `pseq` command, which you install yourself:
 uv tool install pip-sequencer   # or: pipx install pip-sequencer
 ```
 
-The plugin contains instructions only. It has no hooks and sends no data anywhere. To record every pip and uv command that Claude Code runs without relying on the skill, run `pseq init claude` in your project.
+The plugin contains instructions only. It has no hooks and sends no data anywhere. To record every pip and uv command that Claude Code runs without relying on the skill, run `pseq init claude` in your project. For Codex, run `pseq init codex`.
