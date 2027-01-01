@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pip-sequencer"
 # IMPORTANT: Ensure this version number is correct and incremented if needed before final upload!
-version = "0.7.0"
+version = "0.8.0"
 # TODO: Replace with your actual name and email
 authors = [
   { name="Rachill007", email="rahilmaniar18@gmail.com" },
 ]
-description = "Records what you or your AI coding agent install with pip and uv, and undoes it." # Short summary
+description = "Snapshot and roll back Python virtualenvs: records the pip and uv changes that you or AI coding agents make, and undoes them." # Short summary
 readme = "Readme.md" # Specifies the file to use for the long description on PyPI
 requires-python = ">=3.7"
 license = { text = "MIT" }
@@ -41,7 +41,7 @@ classifiers = [
     "Environment :: Console",
 ]
 # Add keywords that users might search for on PyPI
-keywords = ["ai agents", "claude code", "rollback", "undo", "checkpoint", "pip", "virtualenv","uv",  "venv", "version conflicts", "package management", "requirements", "sequence", "order", "install", "uninstall", "dependencies", "reproducible", "environment", "backend"]
+keywords = ["ai agents", "claude code", "rollback", "undo", "snapshot", "restore", "checkpoint", "history", "pip", "virtualenv", "uv", "venv", "version conflicts", "package management", "requirements", "sequence", "order", "install", "uninstall", "dependencies", "reproducible", "environment", "backend"]
 # List runtime dependencies
 dependencies = [
     "packaging",

@@ -4,6 +4,7 @@ Each returns a dict with at least "ok", which the CLI turns into an exit code an
 with --json, prints.
 """
 import os
+import shlex
 import subprocess
 import sys
 
@@ -29,6 +30,32 @@ from .history import (
 from .packages import normalize_name, parse_requested_names
 
 FREEZE_FILE_NAME = "requirements_frozen.txt"
+
+
+def rollback_command(python, history_path, ref=None):
+    """Returns the command that undoes a change, for the same environment and history file.
+
+    Options that the plain command would pick by itself are left out.
+    """
+    def same(a, b):
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+    def portable(path): # Git Bash would drop unquoted backslashes
+        return os.path.abspath(path).replace("\\", "/") if os.name == "nt" else os.path.abspath(path)
+
+    command = ["pseq"]
+    if not same(history_path, get_history_path()):
+        command += ["--file", portable(history_path)]
+    command.append("rollback")
+    if ref is not None:
+        command.append(str(ref))
+    try:
+        default = resolve_python()
+    except PseqError:
+        default = None
+    if not default or not same(python, default):
+        command += ["--python", portable(python)]
+    return subprocess.list2cmdline(command) if os.name == "nt" else " ".join(map(shlex.quote, command))
 
 
 # --- install / uninstall ---
@@ -76,6 +103,8 @@ def _run_and_record(action, backend, packages, pip_args, history_path, python, r
 
     entry_action = action if exit_code == 0 else f"{action}_failed"
     entry = add_history_entry(entry_action, [redact(a) for a in all_args], details, history_path)
+    if exit_code == 0 and any(details["changes"].values()):
+        print(f"To undo this, run: {rollback_command(python, history_path)} (add --dry-run to preview)")
     result.update(entry)
     return result
 
@@ -126,7 +155,7 @@ def rollback(backend=None, ref=None, dry_run=False, pip_args=None, history_path=
         "ok": True, "action": "rollback", "python": python, "checkpoint": target["id"], "dry_run": dry_run,
         "install": {n: p.get("source") or p["version"] for n, p in install.items()}, "remove": remove,
     }
-    print(f"Rolling back to checkpoint {target['id']} from {target['created']}:")
+    print(f"Rolling back {python} to checkpoint {target['id']} from {target['created']}:")
     for name, version in result["install"].items():
         print(f"  install {name} {version}")
     for name in remove:
@@ -141,7 +170,7 @@ def rollback(backend=None, ref=None, dry_run=False, pip_args=None, history_path=
     options = ["--no-deps", "--force-reinstall"] + (pip_args or [])
     if specs:
         # Check that everything is still available before changing anything
-        exit_code, output = run_backend(backend, python, "install", ["--dry-run"] + options + specs)
+        exit_code, output = run_backend(backend, python, "install", ["--dry-run"] + options + specs, check=True)
         if exit_code != 0 and "no such option: --dry-run" not in output: # pip before 22.2
             raise PseqError("Rollback stopped before changing anything, because some packages can't be "
                             f"installed: {summarize_error(output)}")
@@ -166,7 +195,8 @@ def rollback(backend=None, ref=None, dry_run=False, pip_args=None, history_path=
         print(f"Rollback incomplete. {result['error']}", file=sys.stderr)
     else:
         store.set_head(target)
-        print(f"Restored checkpoint {target['id']}. To reverse this, run: pseq rollback {undo['id']}")
+        print(f"Restored checkpoint {target['id']}. To reverse this, run: "
+              f"{rollback_command(python, history_path, undo['id'])}")
     result["undo_checkpoint"] = undo["id"]
     entry = add_history_entry("rollback" if result["ok"] else "rollback_failed", [str(target["id"])], {
         "changes": diff(before["packages"], after["packages"]), "error": result.get("error"),
@@ -217,7 +247,7 @@ def status(history_path=None, python=None, limit=10):
         for failure in result["failures"]:
             print(f"  {failure['sequence']:>3}  {failure['package']}: {(failure['error'] or '').splitlines()[0]}")
     if result["checkpoints"]:
-        print("\nCheckpoints (restore with 'pseq rollback ID'):")
+        print("\nCheckpoints (restore with 'pseq rollback ID', preview with --dry-run):")
         for c in result["checkpoints"]:
             print(f"  {c['id']:>3}  {c['created'][:19]}  {c['name'] or c['kind']}")
     return result

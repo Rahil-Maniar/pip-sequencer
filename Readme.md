@@ -2,12 +2,13 @@
 
 [![PyPI version](https://badge.fury.io/py/pip-sequencer.svg)](https://badge.fury.io/py/pip-sequencer)
 
-**A record of what you or your AI coding agent did to your Python environment, with undo.** Works with pip and uv.
+**Snapshot and roll back Python virtualenvs.** pip-sequencer (`pseq`) records the pip and uv changes that you or your AI coding agent make, and restores the exact earlier versions when one breaks something.
 
 ```console
 $ pseq init claude        # record everything Claude Code installs in this project
 $ pseq status             # see what changed, and what failed
-$ pseq rollback           # undo the last change, dependencies included
+$ pseq rollback --dry-run # preview undoing the last change (add --json for agents)
+$ pseq rollback           # undo it, dependencies included
 ```
 
 Here, an upgrade breaks a Flask 2.2.2 app, and one command brings it back:
@@ -73,14 +74,16 @@ With `--json`, stdout contains only the result, and everything else goes to stde
 ## Undoing changes
 
 ```bash
-pseq rollback --dry-run     # show what would change
+pseq rollback --dry-run     # show what would change; add --json for machine-readable output
 pseq rollback               # undo the last change; repeat to go further back
 pseq checkpoint before-ml   # save the current state under a name
 pseq rollback before-ml     # return to it, even after changes made without pseq
 pseq rollback -- --index-url https://download.pytorch.org/whl/cu121   # pass options to the installer
 ```
 
-A rollback restores the exact version of every package. With pip 22.2+ or uv, it first checks that they can all still be installed, and otherwise changes nothing. `pip` and `pip-sequencer` themselves are left alone. Checkpoints are kept in `.pseq/`, which ignores itself in Git; the last 50 automatic ones are kept.
+A rollback restores the exact version of every package. With pip 22.2+ or uv, it first checks that they can all still be installed, and otherwise changes nothing. That check stops after 10 minutes, or after the number of seconds in `PSEQ_CHECK_TIMEOUT`. `pip` and `pip-sequencer` themselves are left alone. Checkpoints are kept in `.pseq/`, which ignores itself in Git; the last 50 automatic ones are kept.
+
+**In an agent's sandbox on Windows** (such as Codex's), pip can hang because it may not write to its cache or temporary folders. pseq detects this, and runs pip in a way that works there.
 
 ## Which environment is used
 
@@ -242,6 +245,7 @@ pseq uv replay --from-export --start 2
 ## Generated Files Explained
 
 * **.pip_sequence.json** (Default name)
+  * **For agents:** The first entry says what the file is and how to undo changes, so an agent that opens it knows about `pseq`. It isn't a step, and is never replayed.
   * **Purpose:** Complete log of all recorded `install`/`uninstall` actions performed via `pseq`. Contains timestamps, original commands, reasons, results, and failed installs. Credentials in URLs are removed.
   * **Handling:** **Commit this file to version control.** It's the source of truth for your project's setup history.
 

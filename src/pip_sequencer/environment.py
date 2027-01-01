@@ -1,4 +1,5 @@
 """Finding, inspecting and changing the target Python environment."""
+import functools
 import json
 import os
 import re
@@ -171,13 +172,63 @@ def diff(before, after):
 
 # --- Changing it ---
 
+# Sandboxes of coding agents can make pip hang forever on Windows, in two ways:
+# - tempfile retries almost endlessly in folders where it may not create files, such as pip's cache.
+# - Recent Python versions give temporary folders permissions that lock out the sandboxed process itself.
+# This exits with 1 if either is the case. It runs in the target environment, like the snapshot script.
+_SANDBOX_CHECK_SCRIPT = """
+import os, shutil, sys, tempfile
+tempfile.TMP_MAX = 100
+
+def is_writable(directory):
+    while not os.path.isdir(directory) and os.path.dirname(directory) != directory:
+        directory = os.path.dirname(directory)
+    path = os.path.join(directory, "pseq-check-%d" % os.getpid())
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY))
+        os.remove(path)
+    except OSError:
+        return False
+    return True
+
+cache = os.environ.get("PIP_CACHE_DIR") or os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "pip", "cache")
+try:
+    temp = tempfile.mkdtemp()
+except OSError:
+    sys.exit(1)
+ok = is_writable(temp) and is_writable(os.path.abspath(cache))
+shutil.rmtree(temp, ignore_errors=True)
+sys.exit(0 if ok else 1)
+"""
+
+# Contains a sitecustomize.py that avoids both, in pip and the processes that it starts
+_SANDBOX_FIX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sandbox")
+
+# For checks only: stopping an actual change could leave it half done
+CHECK_TIMEOUT = 600
+CHECK_TIMEOUT_VARIABLE = "PSEQ_CHECK_TIMEOUT"
+
+
+@functools.lru_cache(maxsize=None)
+def _is_sandboxed(python):
+    """Tells whether pip would hang, because it can't write to its cache or temporary folders."""
+    if os.name != "nt": # Elsewhere, pip gets an error at once and copes with it
+        return False
+    result = subprocess.run([python, "-c", _SANDBOX_CHECK_SCRIPT], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return result.returncode == 1
+
 def is_uv_available():
     return shutil.which("uv") is not None
 
 
-def run_backend(backend, python, action, args):
-    """Runs 'pip <action>' or 'uv pip <action>'. Returns (exit code, combined output)."""
+def run_backend(backend, python, action, args, check=False):
+    """Runs 'pip <action>' or 'uv pip <action>'. Returns (exit code, combined output).
+
+    With check, the command must not change anything, and is stopped if it takes too long.
+    """
     args = list(args)
+    # Output is captured, so a prompt for credentials would wait forever without being seen
+    env = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_INPUT="1", PYTHONIOENCODING="utf-8")
     if backend == "uv":
         uv = shutil.which("uv")
         if not uv:
@@ -187,11 +238,21 @@ def run_backend(backend, python, action, args):
         command = [python, "-m", "pip", action] + args
 
     print(redact(f"Running command via {backend}: {' '.join(command)}"), flush=True)
-    result = subprocess.run(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        universal_newlines=True, encoding="utf-8", errors="replace",
-        env=dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONIOENCODING="utf-8"),
-    )
+    if backend == "pip" and _is_sandboxed(python):
+        print("pip can't write to its cache or temporary folders, so it runs without a cache and with adjusted "
+              "folder permissions.", flush=True)
+        env["PIP_NO_CACHE_DIR"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (_SANDBOX_FIX_DIR, env.get("PYTHONPATH")) if p)
+    timeout = float(os.environ.get(CHECK_TIMEOUT_VARIABLE) or CHECK_TIMEOUT) if check else None
+    try:
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace", env=env, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise PseqError(f"Stopped before changing anything: {backend} didn't finish checking the packages within "
+                        f"{timeout:g} seconds. They may still be available. To wait longer, set "
+                        f"{CHECK_TIMEOUT_VARIABLE} to a number of seconds.")
     if result.stdout:
         print(result.stdout)
     if result.stderr:
